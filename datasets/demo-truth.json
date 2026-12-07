@@ -1,0 +1,15 @@
+{
+  "seed": 42,
+  "size": 48,
+  "initial": {
+    "CONFLICT": ["rg-deadline-process"],
+    "EXCEPTION": ["rg-deadline-exception", "rg-owner-exception", "rg-security-exception", "rg-limit-exception", "rg-approval-exception"]
+  },
+  "changes": {
+    "deadline": ["rg-deadline-instruction", "rg-deadline-memo", "rg-deadline-faq", "rg-deadline-process"],
+    "owner": ["rg-owner-instruction", "rg-owner-memo", "rg-owner-faq", "rg-owner-process"],
+    "security": ["rg-security-instruction", "rg-security-memo", "rg-security-faq", "rg-security-process"],
+    "limit": ["rg-limit-instruction", "rg-limit-memo", "rg-limit-faq", "rg-limit-process"],
+    "approval": ["rg-approval-instruction", "rg-approval-memo", "rg-approval-faq", "rg-approval-process"]
+  }
+}

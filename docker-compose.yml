@@ -1,0 +1,44 @@
+{
+  "name": "regulation-guardian",
+  "services": {
+    "guardian": {
+      "build": ".",
+      "ports": ["127.0.0.1:${GUARDIAN_PORT:-8787}:8787"],
+      "environment": { "GUARDIAN_PUBLIC_PORT": "${GUARDIAN_PORT:-8787}" },
+      "volumes": ["guardian-data:/app/data"],
+      "init": true,
+      "restart": "no"
+    },
+    "confluence": {
+      "image": "atlassian/confluence:10.2.23-ubuntu-jdk21-r1@sha256:1f394d866a6a71aa5fb4bf0002fd48d9e80dce6faa510fea9018204e2542029d",
+      "profiles": ["confluence"],
+      "ports": ["127.0.0.1:${CONFLUENCE_PORT:-8090}:8090"],
+      "environment": {
+        "ATL_JDBC_URL": "jdbc:postgresql://confluence-db:5432/confluence",
+        "ATL_JDBC_USER": "confluence",
+        "ATL_JDBC_PASSWORD": "${CONFLUENCE_DB_PASSWORD:-}",
+        "ATL_DB_TYPE": "postgresql",
+        "JVM_MINIMUM_MEMORY": "1024m",
+        "JVM_MAXIMUM_MEMORY": "2048m"
+      },
+      "depends_on": { "confluence-db": { "condition": "service_healthy" } },
+      "volumes": ["confluence-data:/var/atlassian/application-data/confluence"]
+    },
+    "confluence-db": {
+      "image": "postgres:17.12-bookworm@sha256:1eff563f6c868b9b433566e9f3cf6e5c79fbd3b95bf70ec7277d376cdbfc50d7",
+      "profiles": ["confluence"],
+      "environment": {
+        "POSTGRES_DB": "confluence",
+        "POSTGRES_USER": "confluence",
+        "POSTGRES_PASSWORD": "${CONFLUENCE_DB_PASSWORD:-}",
+        "POSTGRES_INITDB_ARGS": "--encoding=UTF8 --locale=C"
+      },
+      "volumes": ["confluence-postgres:/var/lib/postgresql/data"],
+      "healthcheck": {
+        "test": ["CMD-SHELL", "pg_isready -U confluence -d confluence"],
+        "interval": "5s", "timeout": "4s", "retries": 24
+      }
+    }
+  },
+  "volumes": { "guardian-data": {}, "confluence-data": {}, "confluence-postgres": {} }
+}
