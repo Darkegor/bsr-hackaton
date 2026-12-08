@@ -11,13 +11,15 @@ import { AppError, assertDocumentRevision, makeProvider } from './providers.mjs'
 import { changeScenario, resetDemo, scenarios, seedDemo, validateDemoParameters } from './demo.mjs';
 import { Store } from './store.mjs';
 import { previewImpact, publishImpact, readImpact } from './impact.mjs';
+import { converse } from './assistant.mjs';
+import { cloudWatch } from './cloud-watch.mjs';
 import { Notifications } from './notifications.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const frontend = resolve(root, 'frontend');
 const dataset = JSON.parse(await readFile(resolve(root, 'datasets/evaluation.json'), 'utf8'));
 const types = { html: 'text/html; charset=utf-8', mjs: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8' };
-const allowedAssets = new Set(['/index.html', '/style.css', '/app.mjs', '/ui.mjs', '/impact.mjs']);
+const allowedAssets = new Set(['/index.html', '/style.css', '/app.mjs', '/ui.mjs', '/impact.mjs', '/assistant.mjs', '/assistant-edit.mjs']);
 const encoding = 'application/json; charset=utf-8';
 const parseCase = ([id, title, norm, target, expected, previous]) => {
   const html = text => text.split('|').map((part, i) => `<p>${i + 1}.1. ${escape(part)}</p>`).join('');
@@ -66,12 +68,14 @@ function report(audit, format) {
     <p>Чтобы сохранить PDF, выберите «Печать» → «Сохранить как PDF» в браузере.</p></body></html>`;
 }
 
-export async function serve({ port = 8787, host = '127.0.0.1', data = resolve(root, '.data'), gmail } = {}) {
+export async function serve({ port = 8787, host = '127.0.0.1', data = resolve(root, '.data'), gmail,
+  assistantOllamaModel = process.env.GUARDIAN_ASSISTANT_OLLAMA_MODEL || '', cloudWatchMs = 5000 } = {}) {
   const store = new Store(data);
   const notifications = new Notifications(store, gmail);
   let address;
   const origin = () => `http://127.0.0.1:${Number(process.env.GUARDIAN_PUBLIC_PORT) || address.port}`;
   const guardian = new Guardian(store, job => notifications.capture(job, origin()));
+  const live = cloudWatch(guardian, cloudWatchMs);
   const csrf = randomBytes(24).toString('hex');
   const bootId = randomBytes(10).toString('hex');
   const evaluations = new Map();
@@ -115,10 +119,11 @@ export async function serve({ port = 8787, host = '127.0.0.1', data = resolve(ro
       if (path === '/api/health' && !post) {
         store.db.prepare('SELECT 1').get();
         return json({ app: 'regulation-guardian', ok: true, bootId, database: 'SQLite', source: config.provider, model: config.aiProvider,
-          csrf, setup: config.configured, job: guardian.getJob()?.status ?? 'idle' });
+          csrf, assistantOllamaModel, cloudWatch: live.status(scope), setup: config.configured, job: guardian.getJob()?.status ?? 'idle' });
       }
       if (path === '/api/settings' && !post) return json(publicConfig(config));
       if (path === '/api/overview' && !post) return json(guardian.overview());
+      if (path === '/api/activity' && !post) return live.subscribe(res, scope);
       if (path === '/api/job' && !post) return json(guardian.getJob());
       if (path === '/api/scenarios' && !post) return json(scenarios.map(({ id, name, short, title }) => ({ id, name, short, title })));
       if (path === '/api/evaluation' && !post) {
@@ -189,6 +194,37 @@ export async function serve({ port = 8787, host = '127.0.0.1', data = resolve(ro
       }
       if (!post) throw new AppError('Маршрут не найден.', 404);
       const input = await payload(req);
+      if (path === '/api/assistant') {
+        const assistantConfig = config.aiProvider === 'local' && assistantOllamaModel
+          ? { ...config, aiProvider: 'ollama', model: assistantOllamaModel, aiUrl: 'http://127.0.0.1:11434/v1', aiKey: '' }
+          : config;
+        const client = new AbortController();
+        res.once('close', () => client.abort());
+        const signal = AbortSignal.any([client.signal, AbortSignal.timeout(120000)]);
+        const stream = input.stream === true;
+        const write = row => { if (!res.destroyed) res.write(JSON.stringify(row) + '\n'); };
+        if (stream) res.writeHead(200, {
+          'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'
+        });
+        try {
+          const result = await converse(guardian, assistantConfig, input, signal,
+            stream ? progress => write({ progress }) : undefined);
+          if (!stream) return json(result);
+          write({ result });
+          return res.end();
+        }
+        catch (error) {
+          if (error.name === 'TimeoutError') error = new AppError('Агент не завершил запрос за две минуты. Уточните вопрос и повторите.', 504);
+          if (stream) {
+            if (!client.signal.aborted) {
+              if (!(error instanceof AppError)) console.error('[assistant]', error.name, error.message);
+              write({ error: error instanceof AppError ? error.message : 'Не удалось получить ответ от агента.' });
+            }
+            return res.end();
+          }
+          throw error;
+        }
+      }
       if (path === '/api/notifications') return json(notifications.savePolicy(scope, input));
       if (path === '/api/notifications/oauth') return json({ url: notifications.startOAuth(input, url.origin) });
       if (path === '/api/notifications/test') {
@@ -358,6 +394,7 @@ export async function serve({ port = 8787, host = '127.0.0.1', data = resolve(ro
   catch (error) { store.close(); throw error; }
   address = server.address();
   const monitor = setInterval(() => guardian.monitor().catch(error => console.error('[monitor]', error.name)), 10000).unref();
+  const watcher = setInterval(() => live.tick(), Math.min(1000, cloudWatchMs)).unref();
   const mailTimer = setInterval(() => {
     try { notifications.dispatch(guardian.scope()).catch(error => console.error('[mail]', error.name)); }
     catch (error) { console.error('[mail]', error.name); }
@@ -366,9 +403,12 @@ export async function serve({ port = 8787, host = '127.0.0.1', data = resolve(ro
   function close() {
     if (!closing) {
       clearInterval(monitor);
+      clearInterval(watcher);
       clearInterval(mailTimer);
+      const activity = live.stop();
       for (const entry of evaluations.values()) entry.controller.abort();
       closing = new Promise((resolve, reject) => server.close(async error => {
+        await activity;
         await guardian.running;
         await Promise.all([...evaluations.values()].map(entry => entry.completion));
         await notifications.active;

@@ -78,7 +78,9 @@ export async function request(url, options = {}, { attempts = 2, timeout = 12000
         const messages = { 401: 'Сервис отклонил учётные данные.', 403: 'Сервис запретил операцию.',
           404: 'Ресурс сервиса не найден. Проверьте URL и пространство.',
           409: 'Сервис отклонил обновление из-за конфликта версий.', 429: 'Достигнут лимит запросов сервиса.' };
-        throw new AppError(messages[response.status] || `Сервис вернул HTTP ${response.status}.`, response.status);
+        const error = new AppError(messages[response.status] || `Сервис вернул HTTP ${response.status}.`, response.status);
+        if (response.status === 429) error.retryAfter = response.headers.get('retry-after');
+        throw error;
       }
       return { data: await response.json(), link: response.headers.get('link') };
     } catch (error) {
@@ -111,18 +113,18 @@ export class Confluence {
     return this.base + this.api + path + '?' + new URLSearchParams(params);
   }
 
-  async getJson(url, method = 'GET', body) {
-    return request(url, { method, headers: this.headers, body: body && JSON.stringify(body) },
-      { attempts: method === 'GET' ? 2 : 1 });
+  async getJson(url, method = 'GET', body, options = {}) {
+    return request(url, { method, headers: this.headers, body: body && JSON.stringify(body), signal: options.signal },
+      { attempts: method === 'GET' ? 2 : 1, ...options });
   }
 
-  async all(url) {
+  async all(url, options) {
     const items = [];
     const visited = new Set();
     while (url) {
       if (visited.has(url) || visited.size >= 300) throw new AppError('Confluence вернул некорректную пагинацию.', 502);
       visited.add(url);
-      const { data, link } = await this.getJson(url);
+      const { data, link } = await this.getJson(url, 'GET', undefined, options);
       if (!Array.isArray(data.results)) throw new AppError('Confluence вернул неожиданный список.', 502);
       items.push(...data.results);
       const next = data._links?.next || link?.match(/<([^>]+)>\s*;\s*rel="?next"?/i)?.[1];
@@ -201,6 +203,14 @@ export class Confluence {
       }
     }
     return pages;
+  }
+
+  async cloudVersions(signal) {
+    const space = await this.spaceId();
+    const items = await this.all(this.query(`/spaces/${encodeURIComponent(space)}/pages`, { status: 'current', limit: '100' }),
+      { signal, attempts: 1, timeout: 8000 });
+    return items.flatMap(item => Number.isSafeInteger(item.version?.number)
+      ? [{ id: String(item.id), title: item.title, version: item.version.number }] : []);
   }
 
   async get(id, version) {

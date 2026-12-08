@@ -28,7 +28,7 @@ const pageRecord = (page, basis) => ({
   docId: page.id, title: page.title, url: page.url, owner: page.owner || '', version: page.version, basis
 });
 
-export async function previewImpact(guardian, id, input) {
+export async function previewImpact(guardian, id, input, { signal } = {}) {
   const { version, quote, replacement } = input;
   if (!Number.isInteger(version) || typeof quote !== 'string' || typeof replacement !== 'string' ||
       !quote.trim() || !replacement.trim() || quote.length > 15000 || replacement.length > 15000 ||
@@ -51,7 +51,8 @@ export async function previewImpact(guardian, id, input) {
     throw new AppError('Регламент изменился во время чтения. Повторите предпросмотр.', 409);
   }
   const changed = { ...source, body };
-  const analyzer = new Analyzer(config);
+  signal?.throwIfAborted();
+  const analyzer = new Analyzer(config, signal);
   const baseline = await analyzer.extract(source);
   const changedRules = await analyzer.extract(changed);
   const vectors = new Map();
@@ -65,6 +66,7 @@ export async function previewImpact(guardian, id, input) {
   const selection = related.slice(0, config.relatedLimit);
   const results = [];
   for (const { page, basis, sameProcess } of selection) {
+    signal?.throwIfAborted();
     const before = await analyzer.compare(source, page, baseline, [], { sameProcess });
     const after = await analyzer.compare(changed, page, changedRules, baseline, { previousPage: source, sameProcess });
     const prior = new Map(before.map(row => [rowKey(row), row]));

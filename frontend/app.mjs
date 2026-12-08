@@ -2,6 +2,7 @@ import { esc, icon, routes, kinds, statuses, busyStages, sources, aiSources, sta
   pill, kindPill, blank, head, cardHead, jump, field, selector, articles, excerpts, graphRoot, graphMarkup,
   graphLegend, revisionChanged } from './ui.mjs';
 import { deliveryLog, impactCandidates, deadlineExampleIndex, impactPage, notificationsPage } from './impact.mjs';
+import { mountAssistant } from './assistant.mjs';
 
 const app = document.querySelector('#app');
 const dialog = document.querySelector('#dialog');
@@ -17,20 +18,44 @@ let csrf;
 let route = 'overview';
 let itemId = '';
 let navigation = 0;
+let navigationPending = false;
 let camera = { x: 0, y: 0, zoom: 1 };
 let stepData = { size: 48, seed: 42, seedDemo: true };
 let lastJob = '';
 let pollTimer;
 const noCache = { cache: 'no-store' };
 const currency = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 });
+const plurals = new Intl.PluralRules('ru');
+const counted = (number, words) => `${number} ${words[plurals.select(number)] ?? words.many}`;
+
+const post = data => ({ method: 'POST', headers: {
+  'Content-Type': 'application/json', 'X-Guardian-Token': csrf }, body: JSON.stringify(data) });
 
 async function api(url, data) {
-  const options = data === undefined ? noCache : { method: 'POST', headers: {
-    'Content-Type': 'application/json', 'X-Guardian-Token': csrf }, body: JSON.stringify(data) };
+  const options = data === undefined ? noCache : post(data);
   const response = await fetch('/api' + url, options);
   const json = await response.json();
   if (!response.ok) throw new Error(json.error || 'Запрос не выполнен.');
   return json;
+}
+
+async function askAgent(data, onProgress) {
+  const response = await fetch('/api/assistant', post({ ...data, stream: true }));
+  if (!response.ok) throw new Error((await response.json()).error || 'Агент недоступен.');
+  if (!response.headers.get('content-type')?.startsWith('application/x-ndjson')) return response.json();
+  let buffer = '';
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk;
+    let end;
+    while ((end = buffer.indexOf('\n')) >= 0) {
+      const row = JSON.parse(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      if (row.error) throw new Error(row.error);
+      if (row.result) return row.result;
+      if (row.progress) onProgress(row.progress);
+    }
+  }
+  throw new Error('Соединение с агентом прервалось. Повторите вопрос.');
 }
 
 function toast(text, error = false) {
@@ -58,37 +83,35 @@ const sourceLink = (url, label) => {
   return `<a class="button sm" href="${esc(url)}" ${url.startsWith('#') ? '' : 'target="_blank" rel="noopener noreferrer"'}>${icon('external', 14)}${esc(label)}</a>`;
 };
 const navLink = page => `<a href="#/${page}" ${page === route ? 'aria-current="page"' : ''}>
-  ${icon(routes[page][1], 17)}${routes[page][0]}${page === 'findings' && state.overview.open ? '<small>' + state.overview.open + '</small>' : ''}</a>`;
+  ${icon(routes[page][1], 17)}${routes[page][0]}${page === 'findings' && state.overview.open ? '<small aria-hidden="true">' + state.overview.open + '</small>' : ''}</a>`;
+const primaryNavigation = ['overview','documents','findings','graph','impact'];
+const workNavigation = ['agent','history','evaluation','demo','notifications','settings'];
+const navigationOrder = [...primaryNavigation, ...workNavigation];
 
 function shell(content) {
   const settings = state.settings;
   const theme = document.documentElement.dataset.theme;
   const spaceLabel = settings.spaceLabel || settings.space;
-  return `<div class="layout"><aside class="sidebar" id="nav-sidebar"><div>
+  return `<div class="layout"><aside class="sidebar" id="nav-sidebar"><div class="sidebar-links">
+    <span class="nav-selection" aria-hidden="true"></span>
     <a class="brand" href="#/overview"><span class="brand-mark">${icon('shield', 22)}</span><span><strong>Regulation Guardian</strong><small>Контроль документации</small></span></a>
     <div class="nav-caption">Рабочее пространство</div>
-    <nav class="nav" aria-label="Документы">${['overview','documents','findings','graph','impact'].map(navLink).join('')}</nav>
+    <nav class="nav" aria-label="Документы">${primaryNavigation.map(navLink).join('')}</nav>
     <div class="nav-caption">Аудит и демонстрация</div>
-    <nav class="nav" aria-label="Аудит и демонстрация">${['agent','history','evaluation','demo','notifications','settings'].map(navLink).join('')}</nav>
+    <nav class="nav" aria-label="Аудит и демонстрация">${workNavigation.map(navLink).join('')}</nav>
     </div><a class="source-side" href="#/settings">${icon('database', 17)}<div><strong>${esc(sources[settings.provider] || 'Источник документов')}</strong><span>${esc(spaceLabel || 'Настройка подключения')}</span></div>${icon('chevron', 12)}</a>
     </aside><div class="main"><header class="topbar"><div class="crumbs">
     <button class="theme-button menu-toggle" data-action="menu" aria-label="Меню" aria-controls="nav-sidebar" aria-expanded="false">${icon('menu', 17)}</button>
     <span class="top-label">Рабочая область</span>${icon('chevron', 12)}<strong>${esc(routes[route][0])}</strong>
     </div><div class="top-actions"><span class="workspace-pill"><i class="dot ${state.overview.synced ? 'green' : ''}"></i>${esc(spaceLabel || 'BSR-DEMO')}</span>
     <button class="theme-button" data-action="theme" aria-label="Переключить тему" title="Переключить тему">${icon(theme === 'dark' ? 'sun' : 'moon', 17)}</button></div></header>
-    <main class="content" id="content">${content}<footer class="foot"><span>Regulation Guardian · Интеллектуальный контроль документации</span>
+    <main class="content" id="content"><div class="route-surface" data-section="${esc(route)}">${content}</div><footer class="foot"><span>Regulation Guardian</span>
     <span>${esc(sources[settings.provider] || '')} · ${esc(aiSources[settings.aiProvider] || '')}</span></footer></main></div></div>`;
 }
 
 function metric(title, value, note, glyph, color = '') {
   return `<div class="kpi"><div class="kpi-top">${esc(title)}<span class="tile-icon ${color}">${icon(glyph, 16)}</span></div>
     <strong class="${color}">${esc(value)}</strong><small>${esc(note)}</small></div>`;
-}
-
-function quick(label, cmd, glyph, color, href) {
-  const content = `<span class="tile-icon ${color}">${icon(glyph, 14)}</span><strong>${esc(label)}</strong>${icon('chevron', 13)}`;
-  return href ? `<a class="quick" href="${href}">${content}</a>` :
-    `<button class="quick" data-action="${cmd}">${content}</button>`;
 }
 
 function progressBanner(job) {
@@ -100,29 +123,44 @@ function progressBanner(job) {
 
 function overviewPage() {
   const info = state.overview;
-  const recent = info.audits.slice(0, 3);
-  const changes = info.audits.flatMap(job => job.changes).filter(change => change.normative && revisionChanged(change)).slice(0, 2);
-  const subtitle = info.synced ? `${sources[info.source]} · Корпоративная база знаний` : 'Интеллектуальный контроль актуальности корпоративной документации';
+  const root = graphRoot(info, state.graph);
+  const change = info.audits.flatMap(job => job.changes).find(row => row.normative && revisionChanged(row));
+  const priority = { Критическая: 0, Высокая: 1, Средняя: 2, Низкая: 3 };
+  const attention = info.findings.filter(row => problem(row) && open(row))
+    .sort((a, b) => (priority[a.severity] ?? 4) - (priority[b.severity] ?? 4)).slice(0, 3);
+  const subtitle = [sources[info.source], state.settings.spaceLabel || state.settings.space].filter(Boolean).join(' · ');
   return head('Состояние документации', subtitle, action('Синхронизация', 'sync', 'refresh') + action('Запустить аудит', 'audit', 'spark', 'primary')) +
-    `<div data-progress>${progressBanner(state.job)}</div><section class="kpis" aria-label="Показатели документации">
-    ${metric('Документы', info.docs ?? 0, (info.norms ?? 0) + ' нормативных источников', 'layer', 'blue')}
+    `<div data-progress>${progressBanner(state.job)}</div>
+    <section class="overview-attention" aria-label="Требуют внимания">
+    ${cardHead('Требуют внимания', '', jump('Все расхождения', '#/findings'))}
+    ${attention.length ? `<ul class="attention-list">${attention.map(row => `<li>
+      <a href="${pathFor('findings',row.id)}"><span class="attention-type">${kindPill(row.kind)}<span class="attention-arrow">${icon('arrow', 19)}</span></span>
+      <strong>${esc(row.docTitle)}</strong>
+      ${row.quote ? `<q>${esc(row.quote)}</q>` : ''}
+      <small><span>${icon('link', 13)}</span>${esc(row.sourceTitle)}</small></a>
+    </li>`).join('')}</ul>` : `<div class="card">${blank(info.lastAudit ? 'Открытых расхождений нет' : 'Ожидается первый аудит',
+      info.lastAudit ? 'Следующие находки появятся после проверки документов.' : 'Запустите аудит, чтобы сравнить связанные документы.')}</div>`}
+    </section>
+    <section class="kpis overview-metrics" aria-label="Показатели документации">
+    ${metric('Документы', info.docs ?? 0, counted(info.norms ?? 0,
+      { one: 'нормативный источник', few: 'нормативных источника', many: 'нормативных источников' }), 'layer', 'blue')}
     ${metric('Расхождения', info.open ?? 0, 'Открытые противоречия и устаревшие пункты', 'alert', 'red')}
     ${metric('Исправлено', info.resolved ?? 0, 'Подтверждено повторной проверкой', 'shield', 'green')}
-    ${metric('Согласованность', info.score != null ? info.score + '%' : '—', (info.exceptions ?? 0) + ' допустимых исключений', 'activity', 'blue')}
-    </section><div class="split-dashboard"><section class="card">
-    ${cardHead('Карта влияния изменений', 'Связи регламента с инструкциями и рабочими материалами', jump('Открыть карту', '#/graph'))}
-    ${graphMarkup(info, state.graph, true)}${graphLegend()}</section>
-    <div class="stack"><section class="card">${cardHead('Центр управления', 'Запустите нужный этап работы')}
-    <div class="quick-list">${quick('Синхронизировать источник','sync','refresh','blue')}
-    ${quick('Сгенерировать демодокументы','seed','layer','green')}${quick('Запустить интеллектуальный аудит','audit','spark','green')}
-    ${quick('Смоделировать изменение регламента','','edit','amber','#/demo')}${quick('Провести демонстрацию','','play','blue','#/demo')}</div></section>
-    <section class="card">${cardHead('Последняя активность', '', jump('История', '#/history'))}
-    ${recent.length || changes.length ? `<ul class="events">${changes.map(change => `<li><span class="tile-icon blue">${icon('edit', 14)}</span>
-      <div><strong>${esc(change.title)}</strong><small>Редакция ${change.before} → ${change.after}</small></div></li>`).join('')}
-      ${recent.map(job => `<li><span class="tile-icon ${job.status === 'failed' ? 'red' : 'green'}">${icon(job.status === 'failed' ? 'alert' : 'check', 14)}</span>
-        <div><strong>${job.operation === 'sync' ? 'Синхронизация' : 'Аудит'} · ${job.status === 'failed' ? 'ошибка' : 'завершён'}</strong>
-        <small>${esc(stamp(job.created))} · ${esc(duration(job.durationMs))}</small></div></li>`).join('')}</ul>` :
-      '<div class="card-body muted">История появится после первого запуска.</div>'}</section></div></div>`;
+    ${metric('Согласованность', info.score != null ? info.score + '%' : '—', counted(info.exceptions ?? 0,
+      { one: 'допустимое исключение', few: 'допустимых исключения', many: 'допустимых исключений' }), 'activity', 'blue')}
+    </section><div class="overview-grid"><section class="card overview-map">
+    ${cardHead('Карта влияния изменений', root?.title, jump('Открыть карту', '#/graph'))}
+    ${graphMarkup(info, root?.id, true)}${graphLegend()}</section>
+    <div class="stack"><section class="card monitor-panel">
+    ${cardHead('Мониторинг', '', jump('История', '#/history'))}
+    <dl><div><dt>Режим</dt><dd><i class="dot ${state.settings.monitor ? 'green' : ''}"></i>
+    ${state.settings.monitor ? state.settings.provider === 'cloud' && state.settings.watchCloud ? 'Cloud · каждые 5 с' : `Каждые ${esc(state.settings.minutes)} мин` : 'Выключен'}</dd></div>
+    <div><dt>Последний аудит</dt><dd>${info.lastAudit ? esc(stamp(info.lastAudit.created)) : 'Ещё не запускался'}</dd></div></dl>
+    </section><section class="card monitor-panel">
+    ${cardHead('Последнее изменение', '', jump('Открыть демо', '#/demo'))}
+    <div class="change-summary">${change ? `<a href="${pathFor('documents',change.id)}">${esc(change.title)}</a>
+      <small>Редакция ${esc(change.before)} → ${esc(change.after)}</small>` : '<p class="muted">Изменений регламентов пока нет.</p>'}
+    </div><div class="monitor-actions">${action('Сгенерировать демодокументы','seed','layer','sm')}</div></section></div></div>`;
 }
 
 function documentPage() {
@@ -259,7 +297,9 @@ function agentDetails(job) {
 
 function agentPage() {
   return head('Центр агента', aiSources[state.settings.aiProvider], action('Синхронизация','sync','refresh') + action('Запустить аудит','audit','spark','primary')) +
-    (state.settings.monitor ? `<p class="notice">Мониторинг включён. Интервал проверки источника — ${esc(state.settings.minutes)} мин.</p>` : '') +
+    (state.settings.monitor ? `<p class="notice">${state.settings.provider === 'cloud' && state.settings.watchCloud
+      ? 'Мониторинг Cloud включён. При доступном источнике версии проверяются каждые 5 секунд. На новую редакцию приходит сообщение в чат.'
+      : `Мониторинг включён. Интервал проверки источника — ${esc(state.settings.minutes)} мин.`}</p>` : '') +
     `<div id="agent-state">${agentDetails(state.job)}</div>`;
 }
 
@@ -348,15 +388,17 @@ function demoPage() {
     ['Проверьте результат', Boolean(verified), applied ? action('Повторная проверка','recheck','refresh','sm primary') : ''],
     ['Откройте итоговый отчёт', false, info.lastAudit ? `<a class="button sm" target="_blank" rel="noopener" href="/api/audits/${esc(info.lastAudit.id)}/html">${icon('file',14)}Открыть отчёт</a>` : '']
   ];
-  return head('Демонстрация', 'Пошаговый сценарий для защиты на хакатоне.', action('Подготовить демостенд','prepare-demo','layer','primary')) +
-    `<div data-progress>${progressBanner(state.job)}</div><section class="card demo-banner">${pill(sources[state.settings.provider] || 'Local Demo Wiki','blue')}
-    <h2>${esc(scenario?.name || 'Выберите сценарий')}</h2><p>${esc(scenario?.short || '')}${scenario ? ' · ' + esc(scenario.title) : ''}</p>
-    <div class="actions">${state.scenarios.map(row => action(row.name,'select-demo','', 'scenario-option',
+  const next = gates.findIndex(([, done, control]) => !done && control);
+  return head('Демонстрация', 'Измените регламент, разберите находки и проверьте исправление.', action('Подготовить демостенд','prepare-demo','layer','primary')) +
+    `<div data-progress>${progressBanner(state.job)}</div><section class="card demo-banner">
+    <div class="demo-intro"><div><h2>${esc(scenario?.name || 'Выберите сценарий')}</h2>
+    <p>${esc(scenario?.title)}</p></div><strong>${esc(scenario?.short)}</strong></div>
+    <div class="actions" role="group" aria-label="Сценарии демонстрации">${state.scenarios.map(row => action(row.name,'select-demo','', 'scenario-option',
       `data-id="${esc(row.id)}" aria-pressed="${row.id === state.scenario}"`)).join('')}</div></section>
-    <div class="split-dashboard"><section class="card">${cardHead('Карта влияния', scenario?.title)}
+    <div class="split-dashboard demo-dashboard"><section class="card">${cardHead('Карта влияния', scenario?.title)}
     ${graphMarkup(info,id,true)}${graphLegend()}</section>
     <section class="card">${cardHead('Ход демонстрации')}<ol class="step-list">${gates.map(([title,done,control],i) =>
-    `<li class="${done ? 'passed' : ''}"><span class="step-indicator">${done ? icon('check',13) : i + 1}</span><div><strong>${esc(title)}</strong>
+    `<li class="${done ? 'passed' : ''}" ${i === next ? 'aria-current="step"' : ''}><span class="step-indicator">${done ? icon('check',13) : i + 1}</span><div><strong>${esc(title)}</strong>
       ${control ? `<div class="stage-action">${control}</div>` : ''}</div></li>`).join('')}</ol></section></div>
     ${rows.length ? `<section class="card detail-stack">${cardHead('Подтверждённые результаты','Из выбранного сценария')}${findingsTable(rows)}</section>` : ''}`;
 }
@@ -426,6 +468,7 @@ function settingsPage() {
     ${field('Интервал, минут','minutes',config.minutes,'number','min="1" max="1440"')}
     ${field('Связанных страниц на источник','relatedLimit',config.relatedLimit,'number','min="3" max="60"')}
     <label class="check wide"><input type="checkbox" name="monitor" ${config.monitor ? 'checked' : ''}>Проверять изменения автоматически</label>
+    ${config.provider === 'cloud' ? `<label class="check wide"><input type="checkbox" name="watchCloud" ${config.watchCloud ? 'checked' : ''}>Ускоренный мониторинг Cloud · проверка версий каждые 5 секунд</label>` : ''}
     <p class="muted wide">Фоновый аудит работает, пока запущен Guardian. Браузер можно закрыть.</p></div></div></section>
     <section class="card">${cardHead('Демонстрационные данные')}<div class="card-body"><div class="actions">
     ${action('Сгенерировать документы','seed','layer')}${local() ? action('Сбросить демобазу','reset','refresh','danger') : ''}</div></div></section></div>
@@ -438,10 +481,29 @@ const renderers = { overview: overviewPage, documents: documentPage, findings: f
   impact: () => impactPage(state.impactSource, state.draft, state.overview.documents, progressBanner(state.job), local() || state.settings.write),
   notifications: () => notificationsPage(state.mail, state.overview.documents) };
 
-function render() {
+function placeSelection(previous) {
+  const marker = app.querySelector('.nav-selection');
+  const active = app.querySelector('.nav a[aria-current="page"]');
+  if (!marker || !active?.offsetHeight) return;
+  const links = marker.parentElement;
+  marker.style.top = `${active.offsetTop}px`;
+  marker.style.height = `${active.offsetHeight}px`;
+  links.classList.add('has-selection');
+  if (previous == null || !marker.animate) return;
+  const distance = previous - marker.getBoundingClientRect().top;
+  if (Math.abs(distance) < 1) return;
+  marker.animate([
+    { transform: `translateY(${distance}px)`, opacity: .8 },
+    { transform: 'translateY(0)', opacity: 1 }
+  ], { id: 'section-selection', duration: 410, easing: 'cubic-bezier(.22, 1, .32, 1)' });
+}
+
+function render(previousSelection) {
   app.innerHTML = shell(renderers[route]());
+  placeSelection(previousSelection);
   if (route === 'evaluation') calcEffect();
   if (route === 'graph') renderCamera();
+  refreshAssistant();
 }
 
 function calcEffect() {
@@ -464,13 +526,22 @@ function calcEffect() {
     .map(([label,value]) => `<div><strong>${esc(value)}</strong>${label}</div>`).join('');
 }
 
-async function loadOverview() { state.overview = await api('/overview'); }
+async function loadOverview() {
+  state.overview = await api('/overview');
+  refreshAssistant();
+}
 
 async function go() {
   const mine = ++navigation;
+  const previous = app.querySelector('.route-surface')?.dataset.section;
   const [key, id, third] = location.hash.replace(/^#\/?/, '').split('/');
   route = Object.hasOwn(routes,key) ? key : state.settings.configured ? 'overview' : 'setup';
   itemId = id || '';
+  navigationPending = true;
+  const changedSection = previous && previous !== route;
+  const animate = changedSection && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  app.classList.toggle('is-navigating', Boolean(animate));
+  if (route === 'graph' && id) state.graph = id;
   if (route === 'settings' || route === 'setup') {
     state.wizard = { ...state.settings };
     state.spaces = [];
@@ -519,8 +590,18 @@ async function go() {
     }
   } catch (error) { toast(error.message, true); }
   if (mine === navigation) {
-    render();
+    const oldSelection = animate ? app.querySelector('.has-selection .nav-selection')?.getBoundingClientRect() : null;
+    navigationPending = false;
+    app.classList.remove('is-navigating');
+    render(oldSelection?.height ? oldSelection.top : undefined);
     window.scrollTo(0, 0);
+    if (animate) {
+      const direction = navigationOrder.indexOf(route) < navigationOrder.indexOf(previous) ? -1 : 1;
+      app.querySelector('.route-surface')?.animate?.([
+        { opacity: .15, transform: `translate3d(8px, ${direction * 20}px, 0) scale(.994)` },
+        { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' }
+      ], { id: 'section-enter', duration: 390, easing: 'cubic-bezier(.2, .75, .3, 1)' });
+    }
   }
 }
 
@@ -549,7 +630,7 @@ async function poll() {
           toast(job.status === 'failed' ? job.error : job.operation === 'sync' ? 'Синхронизация завершена' : 'Аудит завершён', job.status === 'failed');
         }
         await loadOverview();
-        if (!['setup','settings','evaluation','notifications'].includes(route) && !dialog.open) await refresh();
+        if (!navigationPending && !['setup','settings','evaluation','notifications'].includes(route) && !dialog.open) await refresh();
       }
     }
     if (route === 'evaluation' && state.evaluation?.status === 'running') {
@@ -1054,13 +1135,29 @@ app.addEventListener('pointermove', event => {
 });
 for (const name of ['pointerup','pointercancel']) app.addEventListener(name, () => { drag = null; });
 
+const refreshAssistant = mountAssistant(document.querySelector('#assistant-host'), () => ({
+  configured: state.settings.configured,
+  overview: state.overview, scenarios: state.scenarios, draft: state.draft,
+  model: state.settings.aiProvider === 'local' ? state.assistantOllamaModel : state.settings.model,
+  live: state.settings.monitor && state.settings.watchCloud && state.settings.provider === 'cloud',
+  origin: state.settings.sourceUrl,
+  contextId: route === 'findings' && itemId ? state.finding?.docId : route === 'documents' ? state.document?.id : '',
+  sourceId: ({
+    demo: route === 'demo' ? activeNorm() : undefined,
+    graph: state.graph,
+    impact: state.draft?.sourceId || state.impactSource?.id,
+    findings: itemId && state.finding?.sourceId,
+    documents: state.document?.normative ? state.document.id : undefined
+  })[route]
+}), api, askAgent);
+
 try {
-  document.documentElement.dataset.theme = localStorage.getItem('guardian-theme') === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = localStorage.getItem('guardian-theme') === 'dark' ? 'dark' : 'light';
   const [health, settings, overview, job, scenarios] = await Promise.all([
     api('/health'), api('/settings'), api('/overview'), api('/job'), api('/scenarios')
   ]);
   csrf = health.csrf;
-  Object.assign(state,{ settings, overview, job, scenarios });
+  Object.assign(state,{ settings, overview, job, scenarios, assistantOllamaModel: health.assistantOllamaModel });
   window.addEventListener('hashchange', go);
   window.addEventListener('pagehide', () => clearTimeout(pollTimer));
   await go();

@@ -110,20 +110,27 @@ test('Cloud v2 contract covers cursor pagination, spaces, page labels, history a
   assert.ok(mock.seen.every(row => row.auth === 'Basic ' + Buffer.from('demo@example.invalid:demo-token').toString('base64')));
 });
 
-test('automatic monitoring picks up a Confluence edit and audits it without writing to Confluence', async t => {
+test('scheduled and live Cloud monitoring detect versions, push findings, and never write to Confluence', async t => {
   let version = 1;
-  const mock = await fixture(t, ({ path }) => {
+  let limited = false;
+  const resumeAudit = Promise.withResolvers();
+  t.after(() => resumeAudit.resolve());
+  const mock = await fixture(t, async ({ path, params }) => {
     if (path === '/wiki/api/v2/spaces') return { data: { results: [{ id: '900', key: 'BSRDEMO', name: 'BSR-DEMO' }] } };
-    if (path === '/wiki/api/v2/spaces/900/pages') return { data: { results: [
+    if (path === '/wiki/api/v2/spaces/900/pages') {
+      if (limited && !params['body-format']) return { status: 429, headers: { 'Retry-After': '60' } };
+      if (version === 3 && params['body-format']) await resumeAudit.promise;
+      return { data: { results: [
       { id: '11', title: 'Порядок согласования договоров', spaceId: '900', version: { number: version },
-        body: { storage: { value: '<p>2.1. Стандартные договоры согласуют за ' + (version === 1 ? '5' : '3') + ' рабочих дней.</p>' } } },
+        body: { storage: { value: '<p>2.1. Стандартные договоры согласуют за ' + [0,5,3,2][version] + ' рабочих дней.</p>' } } },
       { id: '12', title: 'Памятка по согласованию договоров', spaceId: '900', version: { number: 1 },
         body: { storage: { value: '<p>1.1. Типовые договоры согласуют за 5 рабочих дней.</p><p><a href="?pageId=11">Регламент</a></p>' } } }
-    ] } };
+      ].map(page => params['body-format'] ? page : { id: page.id, title: page.title, version: page.version }) } };
+    }
     if (path === '/wiki/api/v2/pages/11/labels') return { data: { results: [{ name: 'normative' }] } };
     if (path === '/wiki/api/v2/pages/12/labels') return { data: { results: [] } };
   });
-  const system = await setup();
+  const system = await setup({ cloudWatchMs: 35 });
   t.after(() => system.end());
   const { api } = system;
   const { guardian } = system.service;
@@ -147,7 +154,91 @@ test('automatic monitoring picks up a Confluence edit and audits it without writ
   assert.equal(latest.status, 'done');
   assert.ok(latest.changes.some(change => change.id === '11' && change.before === 1 && change.after === 2));
   assert.deepEqual(latest.results.map(row => [row.docId, row.kind]), [['12', 'OUTDATED']]);
+  const timeout = AbortSignal.timeout(6000);
+  const response = await fetch(system.service.url + '/api/activity', { signal: timeout });
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  async function nextEvent() {
+    while (true) {
+      const newline = buffer.indexOf('\n\n');
+      if (newline >= 0) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 2);
+        if (line.startsWith('data: ')) return JSON.parse(line.slice(6));
+      } else {
+        const entry = await reader.read();
+        if (entry.done) throw Error('SSE closed');
+        buffer += entry.value;
+      }
+    }
+  }
+  try {
+    await api('settings', { watchCloud: true });
+    version = 3;
+    const detected = await nextEvent();
+    assert.equal(detected.type, 'change');
+    assert.match(detected.text, /2 → 3/);
+    assert.equal((await api('job')).status, 'running');
+    resumeAudit.resolve();
+    const analyzed = await nextEvent();
+    assert.equal(analyzed.type, 'result');
+    assert.match(analyzed.text, /Документов с расхождениями: 1/);
+    assert.ok(analyzed.links.some(row => row.href.startsWith('#/findings/')));
+    assert.ok(mock.seen.some(row => row.params.status === 'current' && !row.params['body-format']));
+    limited = true;
+    const degraded = await nextEvent();
+    assert.match(degraded.text, /Не удалось проверить версии/);
+    assert.equal((await api('health')).cloudWatch.error, 429);
+    const requests = mock.seen.length;
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(mock.seen.length, requests);
+  } finally { resumeAudit.resolve(); await reader.cancel(); }
   assert.ok(mock.seen.every(row => row.method === 'GET'));
+});
+
+test('assistant executes model-selected tools, reads real evidence, and creates a draft without publishing', async t => {
+  const steps = [];
+  const upstream = await fixture(t, ({ body }) => {
+    const type = body.response_format.json_schema.name;
+    let result;
+    if (type === 'guardian_step') {
+      const { observations, history } = JSON.parse(body.messages[1].content);
+      assert.equal(history[0].text, 'Проверь стандартные заявки');
+      const action = observations.length === 0 ? { tool: 'read', target: 'rg-deadline' } :
+        observations.length === 1 ? { tool: 'preview', target: 'rg-deadline', clause: '2.1',
+          text: 'Стандартные заявки согласуются не позднее 3 рабочих дней.' } :
+          { tool: 'reply', text: 'Проверила прогноз по исходному пункту.' };
+      if (observations.length === 1) assert.ok(observations[0].data.clauses.some(line => line.includes('5 рабочих дней')));
+      steps.push(action.tool);
+      result = { steps: [{ target: '', clause: '', text: '', ...action }] };
+    } else result = type === 'requirements' ? { requirements: [] } : { findings: [] };
+    return { data: { choices: [{ message: { content: JSON.stringify(result) } }] } };
+  });
+  const system = await setup();
+  t.after(() => system.end());
+  const { api } = system;
+  await api('settings', {});
+  await api('seed', {});
+  await api('sync', {}, 202);
+  await system.service.guardian.running;
+  await api('settings', { aiProvider: 'ollama', model: 'test-model', aiUrl: upstream.url + '/v1', aiConsent: true });
+  const answer = await api('assistant', { question: 'А что, если изменить срок с 5 до 3 дней?',
+    sourceId: 'rg-deadline', history: [{ role: 'user', text: 'Проверь стандартные заявки' }] });
+  assert.deepEqual(steps, ['read', 'preview']);
+  assert.deepEqual(answer.trace, ['Действующая редакция', 'Прогноз изменения']);
+  assert.equal((await api('documents/rg-deadline')).version, 1);
+  assert.equal((await api('impact/' + answer.draft.id)).status, 'preview');
+  assert.ok(answer.links.some(row => row.href === '#/impact/drafts/' + answer.draft.id));
+  const { csrf } = await api('health');
+  const streamed = await fetch(system.service.url + '/api/assistant', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-guardian-token': csrf },
+    body: JSON.stringify({ question: 'А что, если изменить срок с 5 до 3 дней?', sourceId: 'rg-deadline',
+      history: [{ role: 'user', text: 'Проверь стандартные заявки' }], stream: true })
+  });
+  assert.match(streamed.headers.get('content-type'), /application\/x-ndjson/);
+  const frames = (await streamed.text()).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(frames.slice(0, -1).map(frame => frame.progress.phase), ['model', 'tool', 'model', 'tool']);
+  assert.ok(frames.at(-1).result.draft);
 });
 
 test('Confluence authorization errors and pagination stay within the configured origin', async t => {

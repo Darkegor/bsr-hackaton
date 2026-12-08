@@ -10,7 +10,7 @@ export const steps = ['Получение документов', 'Обнаруж
 
 export const defaults = {
   provider: 'local', sourceAuth: 'pat', sourceUrl: '', email: '', token: '', space: 'BSR-DEMO', write: false,
-  aiProvider: 'local', aiUrl: '', aiKey: '', model: '', embedding: '', monitor: false, minutes: 15, relatedLimit: 16,
+  aiProvider: 'local', aiUrl: '', aiKey: '', model: '', embedding: '', monitor: false, watchCloud: false, minutes: 15, relatedLimit: 16,
   configured: false
 };
 
@@ -144,7 +144,7 @@ export class Guardian {
     const scope = scopeFor(config);
     this.busy = 'audit';
     const job = { id: randomUUID(), status: 'running', stage: 0, created: clock(), scope, initiator: audit.initiator ?? 'Пользователь',
-      operation, sourceId, aiProvider: config.aiProvider, model: config.model,
+      operation, sourceId, aiProvider: config.aiProvider, model: config.model, ...(audit.live ? { live: true } : {}),
       processed: 0, total: 0, results: [], changes: [], documentIds: [] };
     this.job = job;
     this.progress(job, 0);
@@ -501,7 +501,8 @@ export class Guardian {
 
   async monitor() {
     const config = this.config();
-    if (!config.configured || !config.monitor || this.busy || Date.now() - this.lastMonitor < config.minutes * 60000) return;
+    if (!config.configured || !config.monitor || this.busy || (config.provider === 'cloud' && config.watchCloud) ||
+      Date.now() - this.lastMonitor < config.minutes * 60000) return;
     this.lastMonitor = Date.now();
     this.start({ initiator: 'Мониторинг' });
   }
